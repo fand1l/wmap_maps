@@ -9,7 +9,9 @@ The heights are warped (bilinear) onto Web Mercator at zoom 12, about 24 m a pix
 rounded to STEP metres and written as Terrarium-encoded RGB in lossless WebP: height =
 R * 256 + G + B / 256 - 32768. MapLibre draws hillshading from them, and the app reads them for
 heights, contours, profiles and lines of sight. Lower zooms down to 8 are means of four. Sea
-and anything outside the tiles is 0 m.
+and anything outside the DEM tiles is 0 m; where the region's blocks leave part of a tile of
+zoom 9 or 8 empty, the heights round it are spread into it, so that no cliff rings the region
+in the shading.
 
 Output is an MBTiles file covering the region polygon plus one zoom-14 tile around it; every
 zoom-10 tile is one block of 1024 x 1024 pixels, made in its own process. A JSON summary next
@@ -130,6 +132,23 @@ def block_tiles(block: tuple[int, int], wanted: list[tuple[int, int]], names: se
     return {"block": block, "tiles": tiles, "z10": level, "low": float(heights.min()), "high": float(heights.max())}
 
 
+def fill_gaps(heights: np.ndarray) -> np.ndarray:
+    """NaN filled from the nearest known heights, a pixel a pass; all NaN becomes 0."""
+    known = ~np.isnan(heights)
+    if not known.any():
+        return np.zeros_like(heights)
+    filled = np.where(known, heights, 0.0).astype(np.float64)
+    while not known.all():
+        values = np.pad(filled, 1)
+        weights = np.pad(known.astype(np.float64), 1)
+        total = values[:-2, 1:-1] + values[2:, 1:-1] + values[1:-1, :-2] + values[1:-1, 2:]
+        count = weights[:-2, 1:-1] + weights[2:, 1:-1] + weights[1:-1, :-2] + weights[1:-1, 2:]
+        grow = ~known & (count > 0)
+        filled[grow] = total[grow] / count[grow]
+        known |= grow
+    return filled.astype(np.float32)
+
+
 def upper_zooms(z10: dict) -> list[tuple[int, int, int, bytes]]:
     """Zoom levels 9 down to 8, from the zoom-10 heights."""
     out = []
@@ -137,9 +156,10 @@ def upper_zooms(z10: dict) -> list[tuple[int, int, int, bytes]]:
     for zoom in range(BLOCK_ZOOM - 1, MIN_ZOOM - 1, -1):
         parents = {}
         for (x, y), heights in levels.items():
-            parent = parents.setdefault((x // 2, y // 2), np.zeros((2 * TILE, 2 * TILE), dtype=np.float32))
+            parent = parents.setdefault((x // 2, y // 2), np.full((2 * TILE, 2 * TILE), np.nan, dtype=np.float32))
             parent[(y % 2) * TILE:(y % 2 + 1) * TILE, (x % 2) * TILE:(x % 2 + 1) * TILE] = heights
-        levels = {key: shrink(heights) for key, heights in parents.items()}
+        # A quarter without a block of the region would be a cliff down to 0 m in the shading.
+        levels = {key: shrink(fill_gaps(heights)) for key, heights in parents.items()}
         out += [(zoom, x, y, encode(heights)) for (x, y), heights in sorted(levels.items())]
     return out
 
