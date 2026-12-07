@@ -1,0 +1,203 @@
+name: Imagery
+
+# Satellite imagery of Ukraine from Sentinel-2 (10 m): for every region a mosaic of the newest
+# clear views, as a PMTiles archive of WebP tiles, zoom levels 8 to 14. Built every week and on
+# demand, published as an imagery-* release (never "latest": that is the vector maps') and added
+# to the catalog. Region outlines come from regions.geojson in the latest vector release.
+on:
+  schedule:
+    - cron: '23 1 * * 1'
+  workflow_dispatch:
+    inputs:
+      regions:
+        description: Region ids to build, separated by spaces (UA-30 UA-32); all when empty
+        type: string
+        default: ''
+      days:
+        description: How many days back to look for clear views
+        type: string
+        default: '120'
+      publish:
+        description: Publish the archives as a release
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: imagery
+  cancel-in-progress: false
+
+env:
+  GO_PMTILES_VERSION: v1.31.2
+
+jobs:
+  plan:
+    name: Regions to build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      regions: ${{ steps.plan.outputs.regions }}
+      until: ${{ steps.plan.outputs.until }}
+      days: ${{ steps.plan.outputs.days }}
+    steps:
+      - name: Region outlines
+        run: |
+          curl -fsSL --retry 5 -o regions.geojson \
+            "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/regions.geojson"
+          jq -e '.features | length > 0' regions.geojson
+
+      - name: Plan
+        id: plan
+        env:
+          WANTED: ${{ inputs.regions }}
+          DAYS: ${{ inputs.days || '120' }}
+        run: |
+          [[ "$DAYS" =~ ^[0-9]+$ ]] && (( DAYS >= 7 && DAYS <= 365 )) || { echo "days: 7 to 365"; exit 1; }
+          regions=$(jq -c --arg wanted "$WANTED" '
+            ($wanted | split(" ") | map(select(. != ""))) as $ids
+            | [.features[].properties | select(($ids | length) == 0 or (.id as $id | $ids | index($id)))
+               | {id, file}]' regions.geojson)
+          [ "$(jq length <<< "$regions")" -gt 0 ] || { echo "No such region: $WANTED"; exit 1; }
+          {
+            echo "regions=$regions"
+            # One end for all the regions, so that the blocks they share come out the same.
+            echo "until=$(date -u +%Y-%m-%dT00:00:00Z)"
+            echo "days=$DAYS"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: regions
+          path: regions.geojson
+          retention-days: 3
+
+  region:
+    name: ${{ matrix.region.id }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        region: ${{ fromJSON(needs.plan.outputs.regions) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.25'
+          cache: false
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends python3-rasterio python3-numpy python3-pil
+          # go install checks the module and every dependency against the Go checksum database.
+          go install "github.com/protomaps/go-pmtiles@$GO_PMTILES_VERSION"
+          echo "PMTILES=$(go env GOPATH)/bin/go-pmtiles" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: regions
+
+      - name: Build the mosaic
+        env:
+          REGION: ${{ matrix.region.id }}
+          FILE: ${{ matrix.region.file }}-sentinel2
+          UNTIL: ${{ needs.plan.outputs.until }}
+          DAYS: ${{ needs.plan.outputs.days }}
+        run: |
+          mkdir -p out
+          jq --arg id "$REGION" '.features[] | select(.properties.id == $id)' regions.geojson > region.geojson
+          /usr/bin/python3 scripts/imagery.py --region region.geojson --out "out/$FILE.mbtiles" \
+            --until "$UNTIL" --days "$DAYS" --workers 6
+          "$PMTILES" convert "out/$FILE.mbtiles" "out/$FILE.pmtiles"
+          rm "out/$FILE.mbtiles"
+          ls -l out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: imagery-${{ matrix.region.id }}
+          path: out/
+          retention-days: 3
+          compression-level: 0
+
+  publish:
+    name: Publish
+    needs: [plan, region]
+    # Also when some regions failed: the catalog keeps their older imagery.
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      UNTIL: ${{ needs.plan.outputs.until }}
+      DAYS: ${{ needs.plan.outputs.days }}
+      REGIONS: ${{ needs.plan.outputs.regions }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.25'
+          cache: false
+
+      - name: Install tools
+        run: |
+          go install "github.com/protomaps/go-pmtiles@$GO_PMTILES_VERSION"
+          echo "PMTILES=$(go env GOPATH)/bin/go-pmtiles" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: regions
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: imagery-*
+          path: out
+          merge-multiple: true
+
+      - name: Name the release
+        run: echo "RELEASE_TAG=imagery-$(date -u -d "$UNTIL" +%Y%m%d)-r$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+
+      - name: Label and verify the archives
+        run: >
+          python3 scripts/imagery_finalize.py
+          --pmtiles "$PMTILES"
+          --regions regions.geojson
+          --out-dir out
+          --until "$UNTIL"
+          --days "$DAYS"
+          --release "$RELEASE_TAG"
+          --wanted "$(jq -r 'map(.id) | join(" ")' <<< "$REGIONS")"
+
+      - name: Summary
+        run: cat out/release-notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the release
+        if: github.event_name != 'workflow_dispatch' || inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --latest=false \
+            --title "Супутникові знімки, $(date -u -d "$UNTIL" +%Y-%m-%d)" \
+            --notes-file out/release-notes.md \
+            out/*.pmtiles out/manifest.json
+
+  catalog:
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.publish) }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/catalog.yml

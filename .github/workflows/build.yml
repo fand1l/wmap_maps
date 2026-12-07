@@ -3,7 +3,8 @@ name: Build
 # Offline vector tiles of Ukraine from OpenStreetMap (OpenMapTiles schema, Ukrainian and English
 # names) as PMTiles archives: an overview of the whole country for the small scales and one
 # archive per region (24 oblasts, Crimea, Kyiv, Sevastopol) for the large ones. Published as a
-# release with manifest.json once a month, on demand and after every change to this pipeline.
+# release with manifest.json and the region outlines (regions.geojson) once a month, on demand
+# and after every change to this pipeline; then the catalog is rewritten.
 on:
   schedule:
     - cron: '17 3 4 * *'
@@ -17,7 +18,8 @@ on:
     branches: [main]
     paths:
       - .github/workflows/build.yml
-      - scripts/**
+      - scripts/regions.py
+      - scripts/finalize.py
 
 permissions:
   contents: read
@@ -170,4 +172,11 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "OSM, Україна, $(date -u -d "$OSM_TIMESTAMP" +%Y-%m-%d)" \
             --notes-file out/release-notes.md \
-            out/*.pmtiles out/manifest.json
+            out/*.pmtiles out/manifest.json data/regions/regions.geojson
+
+  catalog:
+    needs: tiles
+    if: github.event_name != 'workflow_dispatch' || inputs.publish
+    permissions:
+      contents: write
+    uses: ./.github/workflows/catalog.yml

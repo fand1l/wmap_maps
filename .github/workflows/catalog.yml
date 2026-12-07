@@ -1,0 +1,51 @@
+name: Catalog
+
+# catalog.json in the release tagged "catalog": every map file the app can download now, from
+# the newest maps-* release and, region by region, the newest imagery-* releases. Rewritten
+# after every build that publishes a release, and on demand.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: catalog
+  cancel-in-progress: false
+
+jobs:
+  catalog:
+    name: Catalog of the map files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Write the catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/catalog.py --repo "$GITHUB_REPOSITORY" --out catalog.json
+
+      # Never "latest": the app before catalog.json reads manifest.json from the latest release.
+      - name: Publish it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view catalog --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload catalog catalog.json --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create catalog catalog.json --repo "$GITHUB_REPOSITORY" --latest=false \
+              --title "Каталог карт" \
+              --notes "catalog.json — усі файли карт, які зараз можна завантажити, і релізи, де вони лежать. Оновлюється після кожної збірки."
+          fi
+          {
+            echo '```'
+            jq -r '.vector.files | "Векторні: \(length) файлів з \(.[0].release)"' catalog.json
+            jq -r '(.imagery.files // []) | "Знімки: \(length) областей"' catalog.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
