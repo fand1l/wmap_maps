@@ -3,7 +3,8 @@
 
 The vector maps come from the newest maps-* release, which has all of them. Satellite imagery
 is built region by region and a run can leave some out, so each region's imagery comes from the
-newest imagery-* release that has it. Every file names the release to download it from.
+newest imagery-* release that has it; the heights likewise from the dem-* releases. Every file
+names the release to download it from.
 
 The releases are read with the GitHub CLI (`gh api`), so GH_TOKEN must be set; their
 manifest.json files are downloaded from the public release URLs. Standard library only.
@@ -21,6 +22,7 @@ from pathlib import Path
 CATALOG_FORMAT = 3
 VECTOR_FORMAT = 2
 IMAGERY_FORMAT = 1
+DEM_FORMAT = 1
 MAX_MANIFEST_BYTES = 1 << 20
 
 
@@ -79,21 +81,32 @@ def vector_set(all_releases: list[dict]) -> dict | None:
     return None
 
 
-def imagery_set(all_releases: list[dict]) -> dict | None:
-    files, attribution = {}, None
+def newest_per_region(all_releases: list[dict], prefix: str, manifest_format: int, *keys: str) -> dict | None:
+    """For each region the file of the newest release of its kind that has it, with the newest
+    release's values of [keys] (such as the attribution)."""
+    files, values = {}, {}
     for release in all_releases:
-        if not release["tag"].startswith("imagery-"):
+        if not release["tag"].startswith(prefix):
             continue
         found = manifest(release)
-        if not found or found.get("format") != IMAGERY_FORMAT:
+        if not found or found.get("format") != manifest_format:
             continue
-        attribution = attribution or found["attribution"]
+        for key in keys:
+            values.setdefault(key, found[key])
         for file in found["files"]:
             if file["id"] not in files and published(release, file):
                 files[file["id"]] = dict(file, release=release["tag"])
     if not files:
         return None
-    return {"attribution": attribution, "files": [files[key] for key in sorted(files)]}
+    return {**values, "files": [files[key] for key in sorted(files)]}
+
+
+def imagery_set(all_releases: list[dict]) -> dict | None:
+    return newest_per_region(all_releases, "imagery-", IMAGERY_FORMAT, "attribution")
+
+
+def dem_set(all_releases: list[dict]) -> dict | None:
+    return newest_per_region(all_releases, "dem-", DEM_FORMAT, "attribution", "encoding")
 
 
 def main() -> None:
@@ -111,11 +124,11 @@ def main() -> None:
     if vector is None:
         sys.exit("No complete maps-* release with a manifest")
     catalog["vector"] = vector
-    imagery = imagery_set(all_releases)
-    if imagery is not None:
-        catalog["imagery"] = imagery
+    for name, found in (("imagery", imagery_set(all_releases)), ("dem", dem_set(all_releases))):
+        if found is not None:
+            catalog[name] = found
     args.out.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    for name in ("vector", "imagery"):
+    for name in ("vector", "imagery", "dem"):
         if name in catalog:
             print(f"{name}: {len(catalog[name]['files'])} files")
 

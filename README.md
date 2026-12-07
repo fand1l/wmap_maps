@@ -7,7 +7,9 @@
   [OpenMapTiles](https://openmaptiles.org/schema/), з назвами українською та англійською —
   раз на місяць, релізи `maps-*`;
 - **супутникові знімки** Sentinel-2 (10 м на піксель), для кожної області мозаїка з
-  найновіших безхмарних знімків — щотижня, релізи `imagery-*`.
+  найновіших безхмарних знімків — щотижня, релізи `imagery-*`;
+- **висоти** Copernicus DEM (30 м) для відмивки рельєфу, горизонталей і профілів — релізи
+  `dem-*`.
 
 Що можна завантажити зараз, перелічує [`catalog.json`](#catalogjson).
 
@@ -87,11 +89,27 @@ https://github.com/fand1l/wmap_maps/releases/download/<release>/<file>
 (`UA-30 UA-32`) і інший період. Якщо збірка якоїсь області не вдалася, каталог лишає для неї
 знімки з попереднього релізу.
 
+## Висоти
+
+Для кожної області — файл `UA-05-vinnytsia-oblast-dem.pmtiles` і т. д.: висоти
+[Copernicus DEM GLO-30](https://registry.opendata.aws/copernicus-dem/) (випуск 2021, крок
+30 м), перенесені білінійно на тайли масштабу 12 (близько 24 м на піксель) і нижчі масштаби
+до 8 як середні з чотирьох ([`scripts/dem.py`](scripts/dem.py)). Тайли — WebP без втрат у
+кодуванні Terrarium: висота = R · 256 + G + B / 256 − 32768 м, округлена до 0,25 м; море — 0 м.
+Застосунок малює з них відмивку рельєфу й горизонталі, показує висоту й будує профілі.
+
+Copernicus DEM — модель поверхні: у лісі це висота верхівок дерев, у місті — дахів, а не
+земля під ними.
+
+Збирає [`.github/workflows/dem.yml`](.github/workflows/dem.yml) лише вручну (Actions → Heights
+→ Run workflow): висоти не змінюються, тож досить зібрати їх раз і знову, коли зміняться межі
+областей. Реліз `dem-РРРРММДД-rN` з `manifest.json` (найнижча й найвища точка кожної області).
+
 ## catalog.json
 
 Реліз `catalog` (не «останній») містить `catalog.json` — усе, що можна завантажити зараз:
-векторні карти з найновішого релізу `maps-*` і для кожної області знімки з найновішого
-релізу `imagery-*`, де вони є. Оновлюється після кожної збірки
+векторні карти з найновішого релізу `maps-*` і для кожної області знімки й висоти з
+найновіших релізів `imagery-*` і `dem-*`, де вони є. Оновлюється після кожної збірки
 ([`.github/workflows/catalog.yml`](.github/workflows/catalog.yml),
 [`scripts/catalog.py`](scripts/catalog.py)).
 
@@ -128,11 +146,16 @@ https://github.com/fand1l/wmap_maps/releases/download/catalog/catalog.json
         "coverage": 0.9993
       }
     ]
+  },
+  "dem": {
+    "attribution": "produced using Copernicus WorldDEM-30 © DLR e.V. …",
+    "encoding": "terrarium",
+    "files": [{ "id": "UA-32", "file": "UA-32-kyiv-oblast-dem.pmtiles", "release": "dem-…", "lowest": 92.1, "highest": 273.4, "…": "як у знімків, без дат" }]
   }
 }
 ```
 
-Кожен файл береться з релізу, названого в `release`. Старі релізи `imagery-*` і `maps-*` можна
+Кожен файл береться з релізу, названого в `release`. Старі релізи `imagery-*`, `dem-*` і `maps-*` можна
 видаляти вручну, коли каталог на них уже не посилається.
 
 ## Як збираються векторні карти
@@ -165,3 +188,8 @@ Enable workflow.
 - Супутникові знімки: дані Copernicus Sentinel, вільне використання за
   [правовою приміткою](https://sentinels.copernicus.eu/documents/247904/690755/Sentinel_Data_Legal_Notice)
   ESA. Показуючи знімки, треба вказувати «Contains modified Copernicus Sentinel data <рік>».
+- Висоти: Copernicus DEM GLO-30, вільна ліцензія для широкого загалу. Для зміненої продукції
+  вона вимагає примітки «produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus
+  Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all
+  rights reserved» і застереження «The organisations in charge of the Copernicus programme by
+  law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30».

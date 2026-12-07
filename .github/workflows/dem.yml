@@ -1,0 +1,116 @@
+name: Heights
+
+# Heights of Ukraine from the Copernicus DEM (GLO-30): for every region a PMTiles archive of
+# Terrarium-encoded lossless WebP tiles, zoom levels 8 to 12, for hillshading, contours,
+# profiles and lines of sight in the app. The DEM hardly ever changes, so this runs on demand:
+# once, and again when the regions change. Published as a dem-* release (never "latest": that
+# is the vector maps') and added to the catalog. Region outlines come from regions.geojson in
+# the latest vector release.
+on:
+  workflow_dispatch:
+    inputs:
+      regions:
+        description: Region ids to build, separated by spaces (UA-30 UA-32); all when empty
+        type: string
+        default: ''
+      publish:
+        description: Publish the archives as a release
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dem
+  cancel-in-progress: false
+
+env:
+  GO_PMTILES_VERSION: v1.31.2
+
+jobs:
+  build:
+    name: Build and publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.25'
+          cache: false
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends python3-rasterio python3-numpy python3-pil
+          # go install checks the module and every dependency against the Go checksum database.
+          go install "github.com/protomaps/go-pmtiles@$GO_PMTILES_VERSION"
+          echo "PMTILES=$(go env GOPATH)/bin/go-pmtiles" >> "$GITHUB_ENV"
+
+      - name: Region outlines
+        env:
+          WANTED: ${{ inputs.regions }}
+        run: |
+          curl -fsSL --retry 5 -o regions.geojson \
+            "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/regions.geojson"
+          ids=$(jq -r --arg wanted "$WANTED" '
+            ($wanted | split(" ") | map(select(. != ""))) as $ids
+            | [.features[].properties | select(($ids | length) == 0 or (.id as $id | $ids | index($id))) | .id]
+            | join(" ")' regions.geojson)
+          [ -n "$ids" ] || { echo "No such region: $WANTED"; exit 1; }
+          echo "IDS=$ids" >> "$GITHUB_ENV"
+
+      - name: Build the heights
+        run: |
+          mkdir -p out
+          for id in $IDS; do
+            file=$(jq -r --arg id "$id" '.features[] | select(.properties.id == $id) | .properties.file' regions.geojson)-dem
+            jq --arg id "$id" '.features[] | select(.properties.id == $id)' regions.geojson > region.geojson
+            echo "::group::$id"
+            /usr/bin/python3 scripts/dem.py --region region.geojson --out "out/$file.mbtiles" --workers 4
+            "$PMTILES" convert "out/$file.mbtiles" "out/$file.pmtiles"
+            rm "out/$file.mbtiles"
+            echo "::endgroup::"
+          done
+          ls -l out
+
+      - name: Name the release
+        run: echo "RELEASE_TAG=dem-$(date -u +%Y%m%d)-r$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+
+      - name: Label and verify the archives
+        run: >
+          python3 scripts/dem_finalize.py
+          --pmtiles "$PMTILES"
+          --regions regions.geojson
+          --out-dir out
+          --release "$RELEASE_TAG"
+          --wanted "$IDS"
+
+      - name: Summary
+        run: cat out/release-notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the release
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --latest=false \
+            --title "Висоти, $(date -u +%Y-%m-%d)" \
+            --notes-file out/release-notes.md \
+            out/*.pmtiles out/manifest.json
+
+  catalog:
+    needs: build
+    if: inputs.publish
+    uses: ./.github/workflows/catalog.yml
+    permissions:
+      contents: write
